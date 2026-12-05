@@ -47,6 +47,7 @@ Vacuum entities for Xiaomi Home.
 """
 from __future__ import annotations
 from typing import Any, Optional
+import json
 import re
 import logging
 
@@ -66,7 +67,76 @@ try:  # VacuumActivity is introduced in HA core 2025.1.0
 except ImportError:
     HA_CORE_HAS_ACTIVITY = False
 
+try:  # Segment / CLEAN_AREA are introduced in HA core 2025.6
+    from homeassistant.components.vacuum import Segment
+    HA_CORE_HAS_CLEAN_AREA = bool(
+        getattr(VacuumEntityFeature, 'CLEAN_AREA', None))
+except ImportError:
+    Segment = None  # type: ignore[assignment,misc]
+    HA_CORE_HAS_CLEAN_AREA = False
+
 _LOGGER = logging.getLogger(__name__)
+
+# Models whose room cleaning has been mapped. `room-information` and
+# `start-vacuum-room-sweep` are not part of the generic vacuum device map, so
+# they are addressed by their raw spec ids. Verified against the MIoT spec of
+# xiaomi.vacuum.ov42gl only; add a model here after checking its spec.
+ROOM_CLEAN_MODELS = {'xiaomi.vacuum.ov42gl'}
+ROOM_INFO_SIID = 2
+ROOM_INFO_PIID = 16
+ROOM_SWEEP_SIID = 15
+ROOM_SWEEP_AIID = 16
+
+
+class _RawAction:
+    """A MIoT action addressed by siid/aiid.
+
+    Used for actions that exist on the device but are not attached to the
+    vacuum entity by specv2entity (they are not in the vacuum device map).
+    """
+
+    __slots__ = ('siid', 'aiid')
+
+    def __init__(self, siid: int, aiid: int) -> None:
+        self.siid = siid
+        self.aiid = aiid
+
+
+def _parse_rooms(value: Any) -> list[dict]:
+    """Normalise a `room-information` payload into [{'id', 'name'}].
+
+    A robot without a saved map answers `{"rooms": [], "map_uid": 0}`. The
+    per-room key names have not been observed yet (that needs a mapping run),
+    so the plausible spellings are accepted and unknown shapes yield [].
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if not isinstance(value, dict):
+        return []
+    rooms = value.get('rooms') or value.get('room_list') or []
+    if not isinstance(rooms, list):
+        return []
+    parsed = []
+    for room in rooms:
+        if not isinstance(room, dict):
+            continue
+        room_id = None
+        for key in ('id', 'room_id', 'roomId', 'roomID'):
+            if room.get(key) is not None:
+                room_id = room[key]
+                break
+        if room_id is None:
+            continue
+        name = None
+        for key in ('name', 'room_name', 'roomName', 'description'):
+            if room.get(key):
+                name = room[key]
+                break
+        parsed.append({'id': room_id, 'name': name or f'Room {room_id}'})
+    return parsed
 
 
 async def async_setup_entry(
@@ -105,6 +175,9 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
 
     _status_map: Optional[dict[int, str]]
     _fan_level_map: Optional[dict[int, str]]
+
+    _action_map: dict[str, MIoTSpecAction]
+    _room_clean: bool
 
     _device_name: str
 
@@ -208,31 +281,115 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                     self._action_stop_and_gocharge = action
                     break
 
+        self._action_map = {action.name: action
+                            for action in entity_data.actions}
+
+        # ov42gl exposes `stop-working` where the device map expects
+        # `stop-sweeping`; without this fallback STOP is simply not offered.
+        self._action_stop_sweeping = (
+            self._action_stop_sweeping or self._action_map.get('stop-working'))
+        if self._action_stop_sweeping is not None:
+            self._attr_supported_features |= VacuumEntityFeature.STOP
+
+        if self._action_map:
+            self._attr_supported_features |= VacuumEntityFeature.SEND_COMMAND
+
+        self._room_clean = (
+            HA_CORE_HAS_CLEAN_AREA
+            and (getattr(self.miot_device, 'model', None)
+                 or getattr(self.miot_device, '_model', '')) in ROOM_CLEAN_MODELS)
+        if self._room_clean:
+            self._attr_supported_features |= VacuumEntityFeature.CLEAN_AREA
+
     async def async_start(self) -> None:
         """Start or resume the cleaning task."""
         if self._prop_status is not None:
             status = self.get_prop_value(prop=self._prop_status)
             if (status in self._prop_status_paused
                ) and self._action_continue_sweep:
-                await self.action_async(action=self._action_continue_sweep)
+                await self._run_action(self._action_continue_sweep)
                 return
-        await self.action_async(action=self._action_start_sweep)
+        await self._run_action(self._action_start_sweep)
 
     async def async_stop(self, **kwargs: Any) -> None:
         """Stop the vacuum cleaner, do not return to base."""
-        await self.action_async(action=self._action_stop_sweeping)
+        await self._run_action(self._action_stop_sweeping)
 
     async def async_pause(self) -> None:
         """Pause the cleaning task."""
-        await self.action_async(action=self._action_pause_sweeping)
+        await self._run_action(self._action_pause_sweeping)
 
     async def async_return_to_base(self, **kwargs: Any) -> None:
         """Set the vacuum cleaner to return to the dock."""
-        await self.action_async(action=self._action_stop_and_gocharge)
+        await self._run_action(self._action_stop_and_gocharge)
 
     async def async_locate(self, **kwargs: Any) -> None:
         """Locate the vacuum cleaner."""
-        await self.action_async(action=self._action_identify)
+        await self._run_action(self._action_identify)
+
+    async def _run_action(
+        self, action: Optional[MIoTSpecAction | _RawAction],
+        in_list: Optional[list] = None
+    ) -> Optional[list]:
+        """Run an action from the entity list or a raw siid/aiid pair."""
+        if action is None:
+            raise RuntimeError(
+                f'action failed, action is None, {self.entity_id}, {self.name}')
+        if isinstance(action, _RawAction):
+            return await self.miot_device.miot_client.action_async(
+                did=self.miot_device.did, siid=action.siid,
+                aiid=action.aiid, in_list=in_list or [])
+        return await self.action_async(action=action, in_list=in_list)
+
+    async def async_send_command(
+        self, command: list[str] | str, params: Any = None, **kwargs: Any
+    ) -> None:
+        """Send a raw MIoT action by name.
+
+        Example: `send_command('start-vacuum-room-sweep', ['4,7'])`.
+        Names come from the MIoT spec actions attached to this entity; a list
+        of commands is executed in order.
+        """
+        commands = command if isinstance(command, (list, tuple)) else [command]
+        for cmd in commands:
+            action = self._action_map.get(cmd)
+            if action is None:
+                raise RuntimeError(
+                    f'unknown command {cmd}, {self.entity_id}, {self.name}, '
+                    f'available: {sorted(self._action_map)}')
+            in_list = params if isinstance(params, (list, tuple)) else None
+            await self._run_action(action, in_list=list(in_list)
+                                   if in_list is not None else None)
+
+    async def async_get_segments(self) -> list:
+        """Return the rooms of the last saved map, if any."""
+        if not self._room_clean or Segment is None:
+            return []
+        rooms = await self._async_get_rooms()
+        return [Segment(id=str(room['id']), name=str(room['name']))
+                for room in rooms]
+
+    async def async_clean_segments(
+        self, segments: list[str], **kwargs: Any
+    ) -> None:
+        """Clean the given room ids, as one comma separated cleanup."""
+        if not self._room_clean:
+            raise NotImplementedError('room cleaning is not supported')
+        room_ids = ','.join(str(segment) for segment in segments)
+        await self._run_action(
+            _RawAction(siid=ROOM_SWEEP_SIID, aiid=ROOM_SWEEP_AIID),
+            in_list=[room_ids])
+
+    async def _async_get_rooms(self) -> list[dict]:
+        try:
+            value = await self.miot_device.miot_client.get_prop_async(
+                did=self.miot_device.did, siid=ROOM_INFO_SIID,
+                piid=ROOM_INFO_PIID)
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _LOGGER.warning('failed to read room information, %s, %s',
+                            self.entity_id, err)
+            return []
+        return _parse_rooms(value)
 
     async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
         """Set fan speed."""
