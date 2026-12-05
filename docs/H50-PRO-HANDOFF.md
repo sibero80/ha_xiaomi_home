@@ -134,9 +134,31 @@ Changes:
   comprehension. It coerces `connect_type`, skips non-LAN values with a
   `_LOGGER.debug`, and logs `lan candidate list, ...` at INFO.
 
-**Confirm the diagnosis in one line** before trusting it: enable debug for
-`custom_components.xiaomi_home.miot.miot_client` and look for
-`lan candidate list, [...]`. An empty `selected` list is the bug.
+**The diagnosis has since been confirmed against the live account**, without
+Home Assistant: `/root/xiaomi/tools/check_lan_gating.py` lifts `_pid_as_int`
+and `_lan_candidate_devices` straight out of the source with `ast` (so the code
+that runs is the code that ships), feeds them the real cloud device list, and
+prints both the fixed and the pre-fix result. Run it with
+`cd /root/xiaomi && .venv/bin/python tools/check_lan_gating.py`; exit 0 is pass:
+
+```
+LAN 1194873182  pid='0' type=0  xiaomi.vacuum.ov42gl
+LAN 320482329   pid='0' type=0  roborock.vacuum.s5e
+LAN 994217844   pid='0' type=0  xiaomi.fan.p70
+candidates: 3 of 3 (expected 3)
+--- before the fix (raw pid, no int()) ---
+devices dropped by `pid in (0, 8, 12, 23)` on a string: 3
+ok: fix recovers all 3 device(s)
+RESULT: PASS
+```
+
+All three account devices report `pid` as the string `"0"`, so before the fix
+the candidate list was empty for the whole account — not just the vacuum.
+Password login is refused on this account (2FA), so the script reuses the
+session tokens in `/root/xiaomi/session.env` (`extract_session.sh`).
+
+What this still does **not** prove: that Home Assistant actually connects over
+OT once the list is non-empty. That needs the runtime check in §6 step 1.
 
 ### 4.2 Suction level (`miot/specs/spec_modify.yaml`)
 
@@ -240,26 +262,52 @@ Do not trust this path until a mapping run has produced a non-empty payload and
 
 ## 8. Verifying changes here
 
-Home Assistant is **not installed** on the capture host, so this branch was
-checked with `python3 -m py_compile` on the three edited modules and
-`yaml.safe_load` on `spec_modify.yaml`. That proves syntax and YAML shape, not
-runtime behaviour. No HA test was run and no entity was exercised — the LAN
-gating fix in particular needs the debug-log confirmation in step 1 of §6.
+Home Assistant is **not installed** on the capture host. Checks actually run:
+
+| Check | Result |
+|---|---|
+| `python3 -m py_compile` on the three edited modules | pass |
+| `yaml.safe_load` on `spec_modify.yaml` (129 entries, new urn present) | pass |
+| `tools/check_lan_gating.py` — shipped code + live device list | pass, 3/3 candidates |
+| HA runtime: entities, LAN session, write path | **not run** |
+
+So the gating logic is proven on real data; nothing else is. No entity was
+exercised, no command was sent to the robot through HA, and `miot_lan.py`'s
+write path plus the `miIO.sub` push are still unexercised. The runtime checks
+in §6 step 1 remain the first thing to do on a machine with HA.
+
+Useful when a runtime check fails: `tools/ot_probe.py` talks to the robot
+directly with the same OT framing HA uses (`probe`, `listen`, `get SIID PIID`,
+`getmany SIID:PIID ...`), which separates "protocol is wrong" from "the
+integration is wrong".
 
 ---
 
 ## 9. Getting this branch onto GitHub
 
-The work is committed locally on branch `h50-pro-support` (two commits on top of
-`75b3acb`). The capture host has no GitHub credentials, so fork + push is one
-command for whoever does:
+**Done.** The fork exists and the branch is pushed:
 
-```bash
-gh auth login              # or: export GH_TOKEN=<token>
-/root/xiaomi/push-fork.sh  # forks to sibero80/ha_xiaomi_home and pushes
-```
+| | |
+|---|---|
+| Fork | https://github.com/sibero80/ha_xiaomi_home |
+| Branch | `h50-pro-support` |
+| Head | `fdb0640` (three commits on top of `75b3acb`) |
+| Open PR against upstream | https://github.com/xiaomi/ha_xiaomi_home/compare/main...sibero80:h50-pro-support |
 
-The script is idempotent: it creates the fork only if missing, then pushes
-`h50-pro-support`. If the fork already exists from the web UI, it still works.
-`origin` remains `xiaomi/ha_xiaomi_home`, so upstream stays clean; the fork is
-added as remote `fork`.
+`origin` is still `xiaomi/ha_xiaomi_home` so upstream stays clean; the fork is
+remote `fork` (`git@github.com:sibero80/ha_xiaomi_home.git`). Auth on the capture
+host is an ed25519 key in `/root/.ssh/` that GitHub resolves as user `sibero80`
+(`ssh -T git@github.com`). No `gh` CLI login and no token are needed — plain
+`git push fork h50-pro-support` works.
+
+The three commits:
+
+| | |
+|---|---|
+| `e12fb9f` | `fix(miot): treat a string pid as a LAN-eligible connect_type` |
+| `0ed6a2d` | `feat(vacuum): H50 Pro support — suction, raw commands, room cleaning` |
+| `fdb0640` | `docs: add fork/push instructions to the H50 Pro handoff` |
+
+`/root/xiaomi/push-fork.sh` is now superseded and can be ignored; it only ever
+wrapped a `gh repo fork` that is no longer needed. Later doc commits are pushed
+the same way: `git push fork h50-pro-support`.
