@@ -78,6 +78,44 @@ from .miot_i18n import MIoTI18n
 
 _LOGGER = logging.getLogger(__name__)
 
+# connect_type values for which the device is reachable over the local
+# network. Values come from the cloud device list `pid` field.
+LAN_CONNECT_TYPES = (0, 8, 12, 23)
+
+
+def _lan_candidate_devices(device_list_cache: dict) -> dict:
+    """Return the cached devices that are eligible for LAN control.
+
+    `connect_type` is compared as an int. The cloud may report it as a
+    string, which used to make this set empty and leave every device on the
+    cloud path (see docs/H50-PRO-HANDOFF.md).
+    """
+    devices: dict = {}
+    for did, info in device_list_cache.items():
+        if 'token' not in info or 'connect_type' not in info:
+            continue
+        try:
+            connect_type = int(info['connect_type'])
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                'skip lan candidate, invalid connect_type, %s, %s',
+                did, info.get('connect_type'))
+            continue
+        if connect_type not in LAN_CONNECT_TYPES:
+            _LOGGER.debug(
+                'skip lan candidate, connect_type %s not in %s, %s',
+                connect_type, LAN_CONNECT_TYPES, did)
+            continue
+        devices[did] = {
+            'token': info['token'],
+            'model': info['model'],
+            'connect_type': connect_type}
+    if device_list_cache:
+        _LOGGER.info(
+            'lan candidate list, %s, selected %s',
+            list(device_list_cache), list(devices))
+    return devices
+
 
 REFRESH_PROPS_DELAY = 0.2
 REFRESH_PROPS_RETRY_DELAY = 3
@@ -1191,15 +1229,8 @@ class MIoTClient:
                 await self.__on_lan_device_state_changed(
                     did=did, state=info, ctx=None)
             _LOGGER.info('lan device list, %s', self._device_list_lan)
-            self._miot_lan.update_devices(devices={
-                did: {
-                    'token': info['token'],
-                    'model': info['model'],
-                    'connect_type': info['connect_type']}
-                for did, info in self._device_list_cache.items()
-                if 'token' in info and 'connect_type' in info
-                and info['connect_type'] in [0, 8, 12, 23]
-            })
+            self._miot_lan.update_devices(
+                devices=_lan_candidate_devices(self._device_list_cache))
         else:
             for did, info in self._device_list_lan.items():
                 if not info.get('online', False):
@@ -1481,15 +1512,8 @@ class MIoTClient:
             self._ctrl_mode == CtrlMode.AUTO
             and self._miot_lan.init_done
         ):
-            self._miot_lan.update_devices(devices={
-                did: {
-                    'token': info['token'],
-                    'model': info['model'],
-                    'connect_type': info['connect_type']}
-                for did, info in self._device_list_cache.items()
-                if 'token' in info and 'connect_type' in info
-                and info['connect_type'] in [0, 8, 12, 23]
-            })
+            self._miot_lan.update_devices(
+                devices=_lan_candidate_devices(self._device_list_cache))
 
         self.__request_show_devices_changed_notify()
 

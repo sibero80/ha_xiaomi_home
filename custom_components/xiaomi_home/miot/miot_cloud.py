@@ -68,6 +68,21 @@ from .miot_error import MIoTErrorCode, MIoTHttpError, MIoTOauthError
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _pid_as_int(pid):
+    """Coerce the cloud `pid` field to int when possible.
+
+    Some accounts receive `pid` as a JSON string (e.g. `"0"`). The LAN
+    transport matches `connect_type` against a tuple of ints, so an
+    unconverted string silently drops the device from the LAN candidate
+    list and LAN is never attempted. See docs/H50-PRO-HANDOFF.md.
+    """
+    try:
+        return int(pid)
+    except (TypeError, ValueError):
+        _LOGGER.debug('unexpected pid, %s, %s', pid, type(pid))
+        return pid
+
 TOKEN_EXPIRES_TS_RATIO = 0.7
 
 
@@ -606,7 +621,7 @@ class MIoTHttpClient:
                 'name': name,
                 'urn': urn,
                 'model': model,
-                'connect_type': device.get('pid', -1),
+                'connect_type': _pid_as_int(device.get('pid', -1)),
                 'token': device.get('token', None),
                 'online': device.get('isOnline', False),
                 'icon': device.get('icon', None),
