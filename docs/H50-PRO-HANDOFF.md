@@ -231,11 +231,14 @@ Do not trust this path until a mapping run has produced a non-empty payload and
 
 ## 6. Next steps, in order
 
-1. **Verify the gating fix.** Enable debug for
+1. **Verify the gating fix in a running HA.** The logic is already proven on
+   live cloud data (§4.1), so what is left is the wiring: enable debug for
    `custom_components.xiaomi_home.miot.miot_client`, reload the integration, and
    confirm `lan candidate list, ... selected ['1194873182']`. If the dict is
-   still empty, the `connect_type` is not what we think and the helper's
-   `_LOGGER` lines will say why.
+   still empty in HA, the cloud payload reaching the integration differs from
+   the one the harness sees — the helper's `_LOGGER` lines say which branch
+   rejected it. A non-empty list but no local traffic points at `miot_lan.py`
+   instead, and `tools/ot_probe.py` will show whether the robot answers.
 2. **Prove the write path with something inert.** `identify` (siid 6) is the
    safest first write: it beeps, moves nothing. Only after that, try
    `set_properties` on `2/9` while docked.
