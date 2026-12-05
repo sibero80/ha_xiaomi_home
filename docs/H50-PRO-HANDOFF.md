@@ -245,3 +245,21 @@ checked with `python3 -m py_compile` on the three edited modules and
 `yaml.safe_load` on `spec_modify.yaml`. That proves syntax and YAML shape, not
 runtime behaviour. No HA test was run and no entity was exercised — the LAN
 gating fix in particular needs the debug-log confirmation in step 1 of §6.
+
+---
+
+## 9. Getting this branch onto GitHub
+
+The work is committed locally on branch `h50-pro-support` (two commits on top of
+`75b3acb`). The capture host has no GitHub credentials, so fork + push is one
+command for whoever does:
+
+```bash
+gh auth login              # or: export GH_TOKEN=<token>
+/root/xiaomi/push-fork.sh  # forks to sibero80/ha_xiaomi_home and pushes
+```
+
+The script is idempotent: it creates the fork only if missing, then pushes
+`h50-pro-support`. If the fork already exists from the web UI, it still works.
+`origin` remains `xiaomi/ha_xiaomi_home`, so upstream stays clean; the fork is
+added as remote `fork`.
