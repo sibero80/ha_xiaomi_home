@@ -46,6 +46,7 @@ off Xiaomi or its affiliates' products.
 Vacuum entities for Xiaomi Home.
 """
 from __future__ import annotations
+import asyncio
 from typing import Any, Optional
 import json
 import re
@@ -84,8 +85,49 @@ _LOGGER = logging.getLogger(__name__)
 ROOM_CLEAN_MODELS = {'xiaomi.vacuum.ov42gl'}
 ROOM_INFO_SIID = 2
 ROOM_INFO_PIID = 16
-ROOM_SWEEP_SIID = 15
+ROOM_SWEEP_SIID = 2
 ROOM_SWEEP_AIID = 16
+ROOM_SWEEP_PIID = 15
+STOP_WORKING_SIID = 2
+STOP_WORKING_AIID = 51
+
+
+def _format_action_in_list(
+    action: MIoTSpecAction, params: Any
+) -> list[dict[str, Any]]:
+    """Format action input params as [{'piid': int, 'value': Any}].
+
+    `miot_client.action_async` expects dict entries with `piid` and `value`
+    (see `notify.py` and `miot_cloud.py`).
+    """
+    if params is None:
+        return []
+    if isinstance(params, dict):
+        if 'piid' in params and 'value' in params:
+            return [params]
+        raise ValueError(
+            f'invalid action param dict for {action.name}: {params}')
+    if isinstance(params, (list, tuple)):
+        if not params:
+            return []
+        if all(
+            isinstance(item, dict) and 'piid' in item and 'value' in item
+            for item in params
+        ):
+            return list(params)
+        if len(params) != len(action.in_):
+            raise ValueError(
+                f'{action.name} expects {len(action.in_)} params '
+                f'({[p.name for p in action.in_]}), got {len(params)}')
+        return [
+            {'piid': prop.iid, 'value': val}
+            for prop, val in zip(action.in_, params)
+        ]
+    if len(action.in_) == 1:
+        return [{'piid': action.in_[0].iid, 'value': params}]
+    raise ValueError(
+        f'{action.name} expects {len(action.in_)} params '
+        f'({[p.name for p in action.in_]}), got {type(params).__name__}')
 
 
 class _RawAction:
@@ -221,25 +263,30 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                             'fullcharge', 'fullpower', 'findchargerpause',
                             'drying', 'washing', 'wash', 'inthewash',
                             'inthedry', 'stationworking', 'dustcollecting',
-                            'upgrade', 'upgrading', 'updating'
+                            'upgrade', 'upgrading', 'updating',
+                            'multitaskstationworking', 'multitaskrecharge',
+                            'stationassistingcleaned'
                     }:
                         self._prop_status_docked.append(item.value)
-                    elif item_name in {'paused', 'pause'}:
+                    elif item_name in {'paused', 'pause', 'mappingpause'}:
                         self._prop_status_paused.append(item.value)
                     elif item_name in {
                             'gocharging', 'cleancompletegocharging',
                             'findchargewash', 'backtowashmop', 'gowash',
-                            'gowashing', 'summon'
+                            'gowashing', 'summon', 'gochargebuildingmap',
+                            'gochargeinstationassistingcleaning'
                     }:
                         self._prop_status_returning.append(item.value)
                     elif item_name in {
-                            'error', 'breakcharging', 'gochargebreak'
+                            'error', 'breakcharging', 'gochargebreak',
+                            'washbreak'
                     }:
                         self._prop_status_error.append(item.value)
                     elif (item_name.find('sweeping') != -1) or (
                             item_name.find('mopping') != -1) or (item_name in {
                                 'cleaning', 'remoteclean', 'continuesweep',
-                                'busy', 'building', 'buildingmap', 'mapping'
+                                'busy', 'building', 'buildingmap', 'mapping',
+                                'remote', 'stationassistingcleaning'
                             }):
                         self._prop_status_cleaning.append(item.value)
             elif prop.name == 'fan-level':
@@ -283,6 +330,11 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
 
         self._action_map = {action.name: action
                             for action in entity_data.actions}
+        spec_instance = getattr(self.miot_device, 'spec_instance', None)
+        if spec_instance is not None:
+            for service in getattr(spec_instance, 'services', ()):
+                for action in getattr(service, 'actions', ()):
+                    self._action_map.setdefault(action.name, action)
 
         # ov42gl exposes `stop-working` where the device map expects
         # `stop-sweeping`; without this fallback STOP is simply not offered.
@@ -347,7 +399,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
         """Send a raw MIoT action by name.
 
         Example: `send_command('start-vacuum-room-sweep', ['4,7'])`.
-        Names come from the MIoT spec actions attached to this entity; a list
+        Names come from the MIoT spec actions attached to this device; a list
         of commands is executed in order.
         """
         commands = command if isinstance(command, (list, tuple)) else [command]
@@ -357,9 +409,8 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                 raise RuntimeError(
                     f'unknown command {cmd}, {self.entity_id}, {self.name}, '
                     f'available: {sorted(self._action_map)}')
-            in_list = params if isinstance(params, (list, tuple)) else None
-            await self._run_action(action, in_list=list(in_list)
-                                   if in_list is not None else None)
+            in_list = _format_action_in_list(action, params)
+            await self._run_action(action, in_list=in_list)
 
     async def async_get_segments(self) -> list:
         """Return the rooms of the last saved map, if any."""
@@ -375,10 +426,20 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
         """Clean the given room ids, as one comma separated cleanup."""
         if not self._room_clean:
             raise NotImplementedError('room cleaning is not supported')
+        if self._prop_status is not None:
+            cur_status = self.get_prop_value(prop=self._prop_status)
+            if (cur_status is not None
+                    and cur_status not in self._prop_status_docked):
+                stop_action: MIoTSpecAction | _RawAction = (
+                    self._action_map.get('stop-working')
+                    or _RawAction(siid=STOP_WORKING_SIID,
+                                  aiid=STOP_WORKING_AIID))
+                await self._run_action(stop_action)
+                await asyncio.sleep(4)
         room_ids = ','.join(str(segment) for segment in segments)
         await self._run_action(
             _RawAction(siid=ROOM_SWEEP_SIID, aiid=ROOM_SWEEP_AIID),
-            in_list=[room_ids])
+            in_list=[{'piid': ROOM_SWEEP_PIID, 'value': room_ids}])
 
     async def _async_get_rooms(self) -> list[dict]:
         try:

@@ -650,6 +650,12 @@ urn:miot-spec-v2:device:thermostat:0000A031:suittc-wk168:1:
 urn:miot-spec-v2:device:toothbrush:0000A07E:xiaomi-p001:1:
   prop.4.1041:
     unit: days
+urn:miot-spec-v2:device:vacuum:0000A006:xiaomi-ov42gl:2:
+  # ov42gl calls suction `mode` (2/9). The vacuum entity only looks for a
+  # property named `fan-level`, so the entity came up without FAN_SPEED.
+  # This is data-only: other vacuum models keep their own `mode` semantics.
+  prop.2.9:
+    name: fan-level
 urn:miot-spec-v2:device:water-purifier:0000A013:roswan-lte01:1:0000D05A:
   prop.4.1:
     unit: ppm
@@ -672,12 +678,6 @@ urn:miot-spec-v2:device:water-purifier:0000A013:xiaomi-s1200g:1:0000D05A:
     unit: L
   prop.5.5:
     unit: L
-urn:miot-spec-v2:device:vacuum:0000A006:xiaomi-ov42gl:2:
-  # ov42gl calls suction `mode` (2/9). The vacuum entity only looks for a
-  # property named `fan-level`, so the entity came up without FAN_SPEED.
-  # This is data-only: other vacuum models keep their own `mode` semantics.
-  prop.2.9:
-    name: fan-level
 urn:miot-spec-v2:device:water-purifier:0000A013:xiaomi-s1200g:2:0000D05A: urn:miot-spec-v2:device:water-purifier:0000A013:xiaomi-s1200g:1:0000D05A
 urn:miot-spec-v2:device:water-purifier:0000A013:yunmi-s20:1:
   prop.4.1:

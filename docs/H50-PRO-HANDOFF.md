@@ -106,9 +106,9 @@ Reduced fields that matter for entities:
 
 Actions (64 on the device): `start-sweep`=1, `stop-sweeping`=2,
 `stop-and-gocharge`=3, `pause-sweeping`=7, `continue-sweep`=8,
-`get-room-configs`=11 (service 15), `start-vacuum-room-sweep`=16 (service 15),
-`start-build-map`=17, `stop-working`=51; `identify` on siid 6, `start-charge`
-on siid 3.
+`get-room-configs`=11 (service 2), `start-vacuum-room-sweep`=16 (service 2,
+`in=[15]` `vacuum-room-ids`), `start-build-map`=17, `stop-working`=51; `identify`
+on siid 6, `start-charge` on siid 3.
 
 Room payload format is a single comma-separated string, e.g. `"4"` or `"4,7"`
 (verified on the robot 2026-08-08).
@@ -177,15 +177,22 @@ This keeps `mode` semantics intact for every other vacuum model, which matters:
 
 ### 4.3 Raw actions (`vacuum.py`)
 
-- `SEND_COMMAND` is now advertised whenever the entity has actions, with
-  `async_send_command()` taking an action name from the MIoT spec
-  (`start-vacuum-room-sweep`, `start-sweep`, …) and optional params. Unknown
-  names raise with the list of valid ones.
+- `SEND_COMMAND` is now advertised whenever `_action_map` is non-empty, with
+  `async_send_command()` taking an action name from any service on
+  `spec_instance` (`start-vacuum-room-sweep`, `start-sweep`, `stop-working`,
+  …) and formatting params as `[{'piid': ..., 'value': ...}]` for
+  `miot_client.action_async`. Unknown names raise with the list of valid ones.
 - `_run_action()` handles both spec actions and `_RawAction(siid, aiid)` pairs,
   for actions that exist on the device but are not in the vacuum device map.
-- `async_stop()` falls back to `stop-working` when `stop-sweeping` is absent,
-  and `STOP` is advertised accordingly. `stop-sweeping` (2/2) does exist here,
-  so the fallback is defensive rather than active.
+- `async_stop()` falls back to `stop-working` (`2/51`, resolved from
+  `spec_instance` actions) when `stop-sweeping` is absent, and `STOP` is
+  advertised accordingly. `stop-sweeping` (2/2) does exist here, so the
+  fallback is defensive rather than active.
+- `VacuumActivity` status mapping in `Vacuum.__init__` covers all 24 `status`
+  (`2/2`) values on `ov42gl` (including `MultiTaskStationWorking`,
+  `MultiTaskRecharge`, `MappingPause`, `GoChargeBuildingMap`, `WashBreak`,
+  `Remote`, `StationAssistingCleaning`, `StationAssistingCleaned`,
+  `GoChargeInStationAssistingCleaning`).
 
 ### 4.4 Room cleaning / `CLEAN_AREA` (`vacuum.py`)
 
@@ -196,28 +203,33 @@ so older cores just don't get the feature).
 
 - `async_get_segments()` reads `2/16` via `miot_client.get_prop_async` and maps
   it through `_parse_rooms()`.
-- `async_clean_segments()` sends `15/16` with `in_list=["4,7"]`.
+- `async_clean_segments()` checks `status`: if the robot is not docked, it
+  runs `stop-working` (`2/51`) and waits 4 seconds (guard against the paused-job
+  whole-house fallback), then calls `2/16` (`start-vacuum-room-sweep`) with
+  `in_list=[{'piid': 15, 'value': '4,7'}]`.
 - `_parse_rooms()` accepts `rooms` / `room_list`, and the keys
   `id|room_id|roomId|roomID` and `name|room_name|roomName|description`.
-  **The real key names are unknown** — the robot answers
-  `{"rooms": [], "map_uid": 0}` because no full map has ever been built. Any
-  unknown shape returns `[]` rather than raising, so the entity stays healthy.
+  The robot currently answers `{"rooms": [], "map_uid": 0}` because no full
+  map has ever been built. Any unknown shape returns `[]` rather than raising,
+  so the entity stays healthy.
 
-Do not trust this path until a mapping run has produced a non-empty payload and
-`_parse_rooms()` has been checked against the real bytes.
+### 4.5 LAN-first property reads (`miot/miot_client.py`)
+
+`get_prop_async()` and `__refresh_props_handler()` now prefer Gateway / LAN when
+`CtrlMode.AUTO` is active and the device is online locally, falling back to the
+cloud HTTP endpoint when local is unavailable or fails. `__refresh_props_from_lan`
+also preserves non-LAN items in `_refresh_props_list` instead of dropping them.
 
 ## 5. What is still broken or unproven
 
 1. **Write path unverified.** Every test so far was read-only by design: no
    `set_properties`, no `action`, and the robot was never made to move or leave
-   the dock. `miot_lan.py`'s write path and push (`miIO.sub`) are unexercised.
+   the dock. `miot_lan.py`'s write path is unexercised.
 2. **No saved map**, therefore no room list. Until then `CLEAN_AREA` is dead
    code and `2/12` stays empty.
-3. **`get_prop_async` is cloud-first** (`miot_client.py`, around line 741). With
-   LAN selected it still tries the HTTP cloud call first. That is fine for
-   correctness but means a cloud outage or a stale token surfaces as latency
-   before the LAN fallback. Consider a LAN-first read path for LAN-only setups;
-   `set_prop_async` is already LAN-first.
+3. **LAN prerequisites in HA.** `MIoTLan` only starts when `net_interfaces` is
+   configured in **Configure → Update LAN control config**, and local push
+   (`miIO.sub`) requires `enable_subscribe` enabled in the same screen.
 4. **Map is not available locally.** siid 10 values are object-store names, so
    the map has to be fetched separately; there is no local map entity here.
 5. **Never add this model to `profile_models.yaml`.** That file gates the
@@ -231,20 +243,20 @@ Do not trust this path until a mapping run has produced a non-empty payload and
 
 ## 6. Next steps, in order
 
-1. **Verify the gating fix in a running HA.** The logic is already proven on
-   live cloud data (§4.1), so what is left is the wiring: enable debug for
-   `custom_components.xiaomi_home.miot.miot_client`, reload the integration, and
-   confirm `lan candidate list, ... selected ['1194873182']`. If the dict is
-   still empty in HA, the cloud payload reaching the integration differs from
-   the one the harness sees — the helper's `_LOGGER` lines say which branch
-   rejected it. A non-empty list but no local traffic points at `miot_lan.py`
-   instead, and `tools/ot_probe.py` will show whether the robot answers.
+1. **Verify the gating fix and LAN reads in a running HA.**
+   - In HA **Configure → Update entity conversion rules** (so `spec_modify.yaml`
+     takes effect) and **Update LAN control config** (select the LAN interface
+     and enable `enable_subscribe`).
+   - Enable debug for `custom_components.xiaomi_home.miot.miot_client`,
+     `custom_components.xiaomi_home.miot.miot_lan`, and
+     `custom_components.xiaomi_home.vacuum`, reload the integration, and confirm
+     `lan candidate list, ... selected ['1194873182']`, `subscribe success`,
+     and `lan get prop`.
 2. **Prove the write path with something inert.** `identify` (siid 6) is the
    safest first write: it beeps, moves nothing. Only after that, try
    `set_properties` on `2/9` while docked.
 3. **Build a map once** (full run, unavoidable). Then dump `2/16` and `2/12`
-   with the OT probe and fix `_parse_rooms()` against real bytes. This is the
-   only blocker on `CLEAN_AREA`.
+   with the OT probe and verify `_parse_rooms()` + `CLEAN_AREA` against real data.
 4. **Confirm the fan-speed ladder** in the UI: Silent / Basic / Strong /
    Full Speed from `2/9`.
 5. Consider `stop-working` vs `stop-sweeping` behaviour: both exist, and

@@ -773,20 +773,7 @@ class MIoTClient:
         if did not in self._device_list_cache:
             raise MIoTClientError(f'did not exist, {did}')
 
-        # NOTICE: Since there are too many request attributes and obtaining
-        # them directly from the hub or device will cause device abnormalities,
-        # so obtaining the cache from the cloud is the priority here.
-        try:
-            if self._network.network_status:
-                result = await self._http.get_prop_async(
-                    did=did, siid=siid, piid=piid)
-                if result:
-                    return result
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            # Catch all exceptions
-            _LOGGER.error(
-                'client get prop from cloud error, %s, %s',
-                err, traceback.format_exc())
+        # Priority local control when CtrlMode.AUTO and device is online locally
         if self._ctrl_mode == CtrlMode.AUTO:
             # Central hub gateway
             device_gw = self._device_list_gateway.get(did, None)
@@ -799,15 +786,42 @@ class MIoTClient:
                 if mips is None:
                     _LOGGER.error('no gw route, %s', device_gw)
                 else:
-                    return await mips.get_prop_async(
-                        did=did, siid=siid, piid=piid)
+                    try:
+                        result = await mips.get_prop_async(
+                            did=did, siid=siid, piid=piid)
+                        if result is not None:
+                            return result
+                    except Exception as err:  # pylint: disable=broad-exception-caught
+                        _LOGGER.warning(
+                            'gw get prop error, %s.%d.%d, %s',
+                            did, siid, piid, err)
             # Lan
             device_lan = self._device_list_lan.get(did, None)
             if device_lan and device_lan.get('online', False):
-                return await self._miot_lan.get_prop_async(
+                try:
+                    result = await self._miot_lan.get_prop_async(
+                        did=did, siid=siid, piid=piid)
+                    _LOGGER.debug(
+                        'lan get prop, %s.%d.%d -> %s',
+                        did, siid, piid, result)
+                    if result is not None:
+                        return result
+                except Exception as err:  # pylint: disable=broad-exception-caught
+                    _LOGGER.warning(
+                        'lan get prop error, %s.%d.%d, %s',
+                        did, siid, piid, err)
+
+        try:
+            if self._network.network_status:
+                result = await self._http.get_prop_async(
                     did=did, siid=siid, piid=piid)
-        # _LOGGER.error(
-        #     'client get prop failed, no-link, %s.%d.%d', did, siid, piid)
+                if result is not None:
+                    return result
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            # Catch all exceptions
+            _LOGGER.error(
+                'client get prop from cloud error, %s, %s',
+                err, traceback.format_exc())
         return None
 
     async def action_async(
@@ -1772,7 +1786,11 @@ class MIoTClient:
 
     @final
     async def __refresh_props_from_lan(self) -> bool:
-        if not self._miot_lan.init_done or len(self._mips_local) > 0:
+        if (
+            self._ctrl_mode != CtrlMode.AUTO
+            or not self._miot_lan.init_done
+            or len(self._mips_local) > 0
+        ):
             return False
         request_list = {}
         succeed_once = False
@@ -1782,14 +1800,17 @@ class MIoTClient:
                 # NOTICE: A device only requests once a cycle, continuous
                 # acquisition of properties can cause device exceptions.
                 continue
-            params = self._refresh_props_list.pop(key)
-            if did not in self._device_list_lan:
+            device_lan = self._device_list_lan.get(did, None)
+            if not device_lan or not device_lan.get('online', False):
                 continue
+            params = self._refresh_props_list.pop(key)
             request_list[did] = {
                 **params,
                 'fut': self._miot_lan.get_prop_async(
                     did=did, siid=params['siid'], piid=params['piid'],
                     timeout_ms=6000)}
+        if not request_list:
+            return False
         results = await asyncio.gather(
             *[v['fut'] for v in request_list.values()])
         for (did, param), result in zip(request_list.items(), results):
@@ -1810,19 +1831,27 @@ class MIoTClient:
         _LOGGER.info(
             'refresh props failed, lan, %s', list(request_list.keys()))
         # Add failed request back to the list
-        self._refresh_props_list.update(request_list)
+        for did, param in request_list.items():
+            self._refresh_props_list[
+                f'{did}|{param["siid"]}|{param["piid"]}'] = {
+                    'did': did,
+                    'siid': param['siid'],
+                    'piid': param['piid']}
         return False
 
     @final
     async def __refresh_props_handler(self) -> None:
         if not self._refresh_props_list:
             return
-        # Cloud, Central hub gateway, Lan control
-        if (
-            await self.__refresh_props_from_cloud()
-            or await self.__refresh_props_from_gw()
-            or await self.__refresh_props_from_lan()
-        ):
+        # Central hub gateway, Lan control, Cloud fallback
+        local_ok = (
+            self._ctrl_mode == CtrlMode.AUTO
+            and (
+                await self.__refresh_props_from_gw()
+                or await self.__refresh_props_from_lan()
+            )
+        )
+        if local_ok or await self.__refresh_props_from_cloud():
             self._refresh_props_retry_count = 0
             if self._refresh_props_list:
                 self._refresh_props_timer = self._main_loop.call_later(
