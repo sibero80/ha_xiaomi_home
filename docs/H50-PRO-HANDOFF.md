@@ -275,24 +275,30 @@ also preserves non-LAN items in `_refresh_props_list` instead of dropping them.
 - `/tmp/xiaomi.vacuum.ov42gl.json` — the MIoT spec (regenerate from the cloud if
   lost; it is also embedded in the firmware image).
 
-## 8. Verifying changes here
+## 8. Verifying changes
 
-Home Assistant is **not installed** on the capture host. Checks actually run:
+Home Assistant is **not installed** on the capture host, so code-level checks run
+here while live runtime checks run on the HA host (`192.168.1.140`, HA `2026.11.3`).
 
 | Check | Result |
 |---|---|
-| `python3 -m py_compile` on the three edited modules | pass |
-| `yaml.safe_load` on `spec_modify.yaml` (129 entries, new urn present) | pass |
+| `python3 -m py_compile` on `vacuum.py`, `miot_client.py`, `miot_cloud.py` | pass |
+| `pytest -v -m github ./test/check_rule_format.py` | pass (9 passed) |
 | `tools/check_lan_gating.py` — shipped code + live device list | pass, 3/3 candidates |
-| HA runtime: entities, LAN session, write path | **not run** |
+| Standalone unit tests (`vacuum.py` + LAN-first `miot_client.py`) | pass |
+| `tools/ot_probe.py sub --wait 5` (silent `miIO.sub` / `miIO.unsub`) | pass (`code: 0` / `code: 0`) |
+| HA `2026.11.3` live runtime (`MIoTLan` on `enp6s18`) | **pass (read-only + push sub)** |
+| HA write path (`set_properties`, `action`) & mapping/`CLEAN_AREA` run | **not run yet** (deferred until daytime/mapping) |
 
-So the gating logic is proven on real data; nothing else is. No entity was
-exercised, no command was sent to the robot through HA, and `miot_lan.py`'s
-write path plus the `miIO.sub` push are still unexercised. The runtime checks
-in §6 step 1 remain the first thing to do on a machine with HA.
+Live HA `2026.11.3` verification observed (2026-12-06):
+- `miot lan init, {'enp6s18'}` and `created socket, enp6s18, 49454`
+- `lan candidate list, ['1194873182', '320482329', '994217844'], selected ['1194873182', '320482329', '994217844']`
+- `change online, 1194873182, True` and `subscribe success, enp6s18, 1194873182`
+- `lan device state changed, 1194873182, {'online': True, 'push_available': True}` and `device sub changed, 1194873182, from None to lan`
+- `275` entities registered for `ov42gl`; `vacuum.xiaomi_de_1194873182_ov42gl` state `'docked'`, `fan_speed='Standard'`, `fan_speed_list=['Silent', 'Standard', 'Strong', 'Turbo']`, `supported_features=29500` (`PAUSE`, `STOP`, `RETURN_HOME`, `FAN_SPEED`, `SEND_COMMAND`, `LOCATE`, `STATE`, `START`, `CLEAN_AREA`).
 
 Useful when a runtime check fails: `tools/ot_probe.py` talks to the robot
-directly with the same OT framing HA uses (`probe`, `listen`, `get SIID PIID`,
+directly with the same OT framing HA uses (`probe`, `listen`, `sub`, `get SIID PIID`,
 `getmany SIID:PIID ...`), which separates "protocol is wrong" from "the
 integration is wrong".
 
@@ -306,7 +312,7 @@ integration is wrong".
 |---|---|
 | Fork | https://github.com/sibero80/ha_xiaomi_home |
 | Branch | `h50-pro-support` |
-| Head | `fdb0640` (three commits on top of `75b3acb`) |
+| Remote | `fork` (`git@github.com:sibero80/ha_xiaomi_home.git`) |
 | Open PR against upstream | https://github.com/xiaomi/ha_xiaomi_home/compare/main...sibero80:h50-pro-support |
 
 `origin` is still `xiaomi/ha_xiaomi_home` so upstream stays clean; the fork is
@@ -315,14 +321,6 @@ host is an ed25519 key in `/root/.ssh/` that GitHub resolves as user `sibero80`
 (`ssh -T git@github.com`). No `gh` CLI login and no token are needed — plain
 `git push fork h50-pro-support` works.
 
-The three commits:
-
-| | |
-|---|---|
-| `e12fb9f` | `fix(miot): treat a string pid as a LAN-eligible connect_type` |
-| `0ed6a2d` | `feat(vacuum): H50 Pro support — suction, raw commands, room cleaning` |
-| `fdb0640` | `docs: add fork/push instructions to the H50 Pro handoff` |
-
 `/root/xiaomi/push-fork.sh` is now superseded and can be ignored; it only ever
-wrapped a `gh repo fork` that is no longer needed. Later doc commits are pushed
+wrapped a `gh repo fork` that is no longer needed. Later commits are pushed
 the same way: `git push fork h50-pro-support`.
