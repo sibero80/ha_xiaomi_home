@@ -196,22 +196,22 @@ This keeps `mode` semantics intact for every other vacuum model, which matters:
 
 ### 4.4 Room cleaning / `CLEAN_AREA` (`vacuum.py`)
 
-Implemented but **UNVERIFIED — it cannot be tested until the robot has a saved
-map**. Gated on `ROOM_CLEAN_MODELS = {'xiaomi.vacuum.ov42gl'}` and on the core
-version having `VacuumEntityFeature.CLEAN_AREA` (2025.6+; imported defensively,
-so older cores just don't get the feature).
+**Verified end-to-end on live hardware (2026-12-07).** Gated on
+`ROOM_CLEAN_MODELS = {'xiaomi.vacuum.ov42gl'}` and on the core version having
+`VacuumEntityFeature.CLEAN_AREA` (2025.6+; imported defensively, so older cores
+just don't get the feature).
 
 - `async_get_segments()` reads `2/16` via `miot_client.get_prop_async` and maps
-  it through `_parse_rooms()`.
-- `async_clean_segments()` checks `status`: if the robot is not docked, it
-  runs `stop-working` (`2/51`) and waits 4 seconds (guard against the paused-job
-  whole-house fallback), then calls `2/16` (`start-vacuum-room-sweep`) with
-  `in_list=[{'piid': 15, 'value': '4,7'}]`.
+  it through `_parse_rooms()`. Live `2/16` payload observed:
+  `{"rooms":[{"id":3,"name":"Sala"},...],"map_uid":1}`.
+- `async_clean_segments(self, segment_ids: list[str], **kwargs)` (note: HA core
+  `services.py` calls `segment_ids=` by keyword) checks `status`: if the robot
+  is not docked, it runs `stop-working` (`2/51`) and waits 4 seconds (guard
+  against the paused-job whole-house fallback), then calls `2/16`
+  (`start-vacuum-room-sweep`) with `in_list=[{'piid': 15, 'value': '4,7'}]`.
 - `_parse_rooms()` accepts `rooms` / `room_list`, and the keys
-  `id|room_id|roomId|roomID` and `name|room_name|roomName|description`.
-  The robot currently answers `{"rooms": [], "map_uid": 0}` because no full
-  map has ever been built. Any unknown shape returns `[]` rather than raising,
-  so the entity stays healthy.
+  `id|room_id|roomId|roomID` and `name|room_name|roomName|description`. Any
+  unknown shape returns `[]` rather than raising, so the entity stays healthy.
 
 ### 4.5 LAN-first property reads (`miot/miot_client.py`)
 
@@ -220,47 +220,30 @@ so older cores just don't get the feature).
 cloud HTTP endpoint when local is unavailable or fails. `__refresh_props_from_lan`
 also preserves non-LAN items in `_refresh_props_list` instead of dropping them.
 
-## 5. What is still broken or unproven
+## 5. Remaining limitations / notes
 
-1. **Write path unverified.** Every test so far was read-only by design: no
-   `set_properties`, no `action`, and the robot was never made to move or leave
-   the dock. `miot_lan.py`'s write path is unexercised.
-2. **No saved map**, therefore no room list. Until then `CLEAN_AREA` is dead
-   code and `2/12` stays empty.
-3. **LAN prerequisites in HA.** `MIoTLan` only starts when `net_interfaces` is
+1. **LAN prerequisites in HA.** `MIoTLan` only starts when `net_interfaces` is
    configured in **Configure → Update LAN control config**, and local push
    (`miIO.sub`) requires `enable_subscribe` enabled in the same screen.
-4. **Map is not available locally.** siid 10 values are object-store names, so
-   the map has to be fetched separately; there is no local map entity here.
-5. **Never add this model to `profile_models.yaml`.** That file gates the
-   Xiaomi cloud *spec* fetch; the spec is already cached and the whole point is
-   to work without cloud dependence.
-6. **Firmware update pending**: cloud reports `4.5.8_0085`, the image on disk is
+2. **Map is not available locally.** `siid 10` values are object-store names
+   (e.g. `2276091269/1194873182/0`), so the visual map has to be fetched
+   separately; there is no local map image entity here.
+3. **Never add this model to `profile_models.yaml`.** That file gates local
+   control (`miot_lan.py`) / profile handling; the spec is cached and local
+   control works cleanly via MIoT-OT.
+4. **Firmware update pending**: cloud reports `4.5.8_0085`, the image on disk is
    `0087`. SigmaStar secure-boot fuse state is still unknown, so no
    modified image has been flashed.
-7. `image.py`-style entities, `identify`, and cleaning history were not
-   reviewed — out of scope for this pass.
+5. `stop-working` (`2/51`) vs `stop-sweeping` (`2/2`) edge behaviour on a
+   mid-room clean was not separately compared (`async_stop` prefers `2/2`,
+   while `async_clean_segments` reset guard uses `2/51`, which is proven).
 
-## 6. Next steps, in order
+## 6. Follow-up cleanup (optional)
 
-1. **Verify the gating fix and LAN reads in a running HA.**
-   - In HA **Configure → Update entity conversion rules** (so `spec_modify.yaml`
-     takes effect) and **Update LAN control config** (select the LAN interface
-     and enable `enable_subscribe`).
-   - Enable debug for `custom_components.xiaomi_home.miot.miot_client`,
-     `custom_components.xiaomi_home.miot.miot_lan`, and
-     `custom_components.xiaomi_home.vacuum`, reload the integration, and confirm
-     `lan candidate list, ... selected ['1194873182']`, `subscribe success`,
-     and `lan get prop`.
-2. **Prove the write path with something inert.** `identify` (siid 6) is the
-   safest first write: it beeps, moves nothing. Only after that, try
-   `set_properties` on `2/9` while docked.
-3. **Build a map once** (full run, unavoidable). Then dump `2/16` and `2/12`
-   with the OT probe and verify `_parse_rooms()` + `CLEAN_AREA` against real data.
-4. **Confirm the fan-speed ladder** in the UI: Silent / Basic / Strong /
-   Full Speed from `2/9`.
-5. Consider `stop-working` vs `stop-sweeping` behaviour: both exist, and
-   `async_stop` currently prefers `stop-sweeping`.
+1. Remove the temporary `custom_components.xiaomi_home.*: debug` logger lines
+   from `/config/configuration.yaml` on HA once you're done inspecting logs.
+2. In HA **Settings → Voice assistants / Areas**, assign room `5` (`Andrea`) if
+   an HA area exists for it (7 of 8 rooms already mapped to HA areas).
 
 ## 7. Tooling on the capture host
 
@@ -287,15 +270,16 @@ here while live runtime checks run on the HA host (`192.168.1.140`, HA `2026.11.
 | `tools/check_lan_gating.py` — shipped code + live device list | pass, 3/3 candidates |
 | Standalone unit tests (`vacuum.py` + LAN-first `miot_client.py`) | pass |
 | `tools/ot_probe.py sub --wait 5` (silent `miIO.sub` / `miIO.unsub`) | pass (`code: 0` / `code: 0`) |
-| HA `2026.11.3` live runtime (`MIoTLan` on `enp6s18`) | **pass (read-only + push sub)** |
-| HA write path (`set_properties`, `action`) & mapping/`CLEAN_AREA` run | **not run yet** (deferred until daytime/mapping) |
+| HA `2026.11.3` live runtime (`MIoTLan` on `enp6s18`) | **pass (read, write, push, room clean)** |
 
-Live HA `2026.11.3` verification observed (2026-12-06):
+Live HA `2026.11.3` verification observed (2026-12-06 / 2026-12-07):
 - `miot lan init, {'enp6s18'}` and `created socket, enp6s18, 49454`
 - `lan candidate list, ['1194873182', '320482329', '994217844'], selected ['1194873182', '320482329', '994217844']`
-- `change online, 1194873182, True` and `subscribe success, enp6s18, 1194873182`
-- `lan device state changed, 1194873182, {'online': True, 'push_available': True}` and `device sub changed, 1194873182, from None to lan`
-- `275` entities registered for `ov42gl`; `vacuum.xiaomi_de_1194873182_ov42gl` state `'docked'`, `fan_speed='Standard'`, `fan_speed_list=['Silent', 'Standard', 'Strong', 'Turbo']`, `supported_features=29500` (`PAUSE`, `STOP`, `RETURN_HOME`, `FAN_SPEED`, `SEND_COMMAND`, `LOCATE`, `STATE`, `START`, `CLEAN_AREA`).
+- `change online, 1194873182, True`, `subscribe success, enp6s18, 1194873182`, and `device sub changed, 1194873182, from None to lan`
+- `275` entities registered for `ov42gl`; `vacuum.xiaomi_de_1194873182_ov42gl` state `'docked'`, `fan_speed='Strong'`, `fan_speed_list=['Silent', 'Standard', 'Strong', 'Turbo']`, `supported_features=29500` (`PAUSE`, `STOP`, `RETURN_HOME`, `FAN_SPEED`, `SEND_COMMAND`, `LOCATE`, `STATE`, `START`, `CLEAN_AREA`).
+- Docked LAN writes: `vacuum.locate` → `lan action 6, 1 -> {'out': [], 'code': 0}`; `vacuum.set_fan_speed` (`Standard` ↔ `Strong`) → `lan set prop 2.9` + `properties_changed` local push.
+- `vacuum/get_segments` WebSocket → `lan get prop 2.16` returning all 8 rooms (`Sala`, `Cuarto`, `Andrea`, `David`, `Cocina`, `Pasillo`, `Gimnasio`, `Balcón`).
+- Live room clean (`send_command('start-vacuum-room-sweep', ['12'])`) → `lan action 2, 16`, held `{"rooms":[12],"clean_mode":3}` past 6s; `vacuum.pause` → `lan action 2, 7`, `paused`; `vacuum.clean_area` from `paused` state → `lan action 2, 51` (`stop-working` guard) + `lan action 2, 16`, held `{"rooms":[12],"clean_mode":3}` past 10s; `vacuum.return_to_base` → `lan action 2, 3`, docked cleanly and settings restored.
 
 Useful when a runtime check fails: `tools/ot_probe.py` talks to the robot
 directly with the same OT framing HA uses (`probe`, `listen`, `sub`, `get SIID PIID`,

@@ -421,7 +421,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                 for room in rooms]
 
     async def async_clean_segments(
-        self, segments: list[str], **kwargs: Any
+        self, segment_ids: list[str], **kwargs: Any
     ) -> None:
         """Clean the given room ids, as one comma separated cleanup."""
         if not self._room_clean:
@@ -436,7 +436,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                                   aiid=STOP_WORKING_AIID))
                 await self._run_action(stop_action)
                 await asyncio.sleep(4)
-        room_ids = ','.join(str(segment) for segment in segments)
+        room_ids = ','.join(str(segment) for segment in segment_ids)
         await self._run_action(
             _RawAction(siid=ROOM_SWEEP_SIID, aiid=ROOM_SWEEP_AIID),
             in_list=[{'piid': ROOM_SWEEP_PIID, 'value': room_ids}])
