@@ -96,6 +96,26 @@ STOP_WORKING_SIID = 2
 STOP_WORKING_AIID = 51
 
 
+def _coerce_action_param(
+    prop: MIoTSpecProperty | None, value: Any
+) -> Any:
+    """Coerce action input value to match the MIoT spec property type.
+
+    Home Assistant's native Jinja typing turns numeric strings like ``"9"``
+    into ``int`` when scripts pass templated single-room ids to
+    ``vacuum.send_command``. Sending an ``int`` to a ``str`` MIoT parameter
+    causes ov42gl firmware's miio_client to crash and restart.
+    """
+    if (
+        prop is not None
+        and getattr(prop, 'format_', None) is str
+        and value is not None
+        and not isinstance(value, str)
+    ):
+        return str(value)
+    return value
+
+
 def _format_action_in_list(
     action: MIoTSpecAction, params: Any
 ) -> list[dict[str, Any]]:
@@ -108,7 +128,12 @@ def _format_action_in_list(
         return []
     if isinstance(params, dict):
         if 'piid' in params and 'value' in params:
-            return [params]
+            props_by_iid = {prop.iid: prop for prop in action.in_}
+            return [{
+                **params,
+                'value': _coerce_action_param(
+                    props_by_iid.get(params['piid']), params['value']),
+            }]
         raise ValueError(
             f'invalid action param dict for {action.name}: {params}')
     if isinstance(params, (list, tuple)):
@@ -118,17 +143,26 @@ def _format_action_in_list(
             isinstance(item, dict) and 'piid' in item and 'value' in item
             for item in params
         ):
-            return list(params)
+            props_by_iid = {prop.iid: prop for prop in action.in_}
+            return [
+                {
+                    **item,
+                    'value': _coerce_action_param(
+                        props_by_iid.get(item['piid']), item['value']),
+                }
+                for item in params
+            ]
         if len(params) != len(action.in_):
             raise ValueError(
                 f'{action.name} expects {len(action.in_)} params '
                 f'({[p.name for p in action.in_]}), got {len(params)}')
         return [
-            {'piid': prop.iid, 'value': val}
+            {'piid': prop.iid, 'value': _coerce_action_param(prop, val)}
             for prop, val in zip(action.in_, params)
         ]
     if len(action.in_) == 1:
-        return [{'piid': action.in_[0].iid, 'value': params}]
+        prop = action.in_[0]
+        return [{'piid': prop.iid, 'value': _coerce_action_param(prop, params)}]
     raise ValueError(
         f'{action.name} expects {len(action.in_)} params '
         f'({[p.name for p in action.in_]}), got {type(params).__name__}')
