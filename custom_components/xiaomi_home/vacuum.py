@@ -88,6 +88,10 @@ ROOM_INFO_PIID = 16
 ROOM_SWEEP_SIID = 2
 ROOM_SWEEP_AIID = 16
 ROOM_SWEEP_PIID = 15
+# On ov42gl, stop-sweeping (2/2) stops active cleaning/paused tasks, whereas
+# stop-working (2/51) only cancels return-to-charge (otherwise sends resume).
+STOP_SWEEPING_SIID = 2
+STOP_SWEEPING_AIID = 2
 STOP_WORKING_SIID = 2
 STOP_WORKING_AIID = 51
 
@@ -363,9 +367,35 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                 return
         await self._run_action(self._action_start_sweep)
 
+    def _resolve_stop_action(
+        self
+    ) -> Optional[MIoTSpecAction | _RawAction]:
+        """Pick the right stop action for the current vacuum state."""
+        if (self._prop_status is not None
+                and self.get_prop_value(prop=self._prop_status)
+                in self._prop_status_returning):
+            return (
+                self._action_map.get('stop-working')
+                or (self._action_stop_sweeping if not self._room_clean
+                    else _RawAction(siid=STOP_WORKING_SIID,
+                                    aiid=STOP_WORKING_AIID)))
+        return self._action_stop_sweeping
+
+    async def _async_stop_if_active(self) -> None:
+        """Stop and wait before starting a room clean from a non-docked state."""
+        if self._prop_status is None:
+            return
+        cur_status = self.get_prop_value(prop=self._prop_status)
+        if cur_status is not None and cur_status not in self._prop_status_docked:
+            stop_action = (
+                self._resolve_stop_action()
+                or _RawAction(siid=STOP_SWEEPING_SIID, aiid=STOP_SWEEPING_AIID))
+            await self._run_action(stop_action)
+            await asyncio.sleep(4)
+
     async def async_stop(self, **kwargs: Any) -> None:
         """Stop the vacuum cleaner, do not return to base."""
-        await self._run_action(self._action_stop_sweeping)
+        await self._run_action(self._resolve_stop_action())
 
     async def async_pause(self) -> None:
         """Pause the cleaning task."""
@@ -409,6 +439,8 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
                 raise RuntimeError(
                     f'unknown command {cmd}, {self.entity_id}, {self.name}, '
                     f'available: {sorted(self._action_map)}')
+            if (cmd == 'start-vacuum-room-sweep' and self._room_clean):
+                await self._async_stop_if_active()
             in_list = _format_action_in_list(action, params)
             await self._run_action(action, in_list=in_list)
 
@@ -426,16 +458,7 @@ class Vacuum(MIoTServiceEntity, StateVacuumEntity):
         """Clean the given room ids, as one comma separated cleanup."""
         if not self._room_clean:
             raise NotImplementedError('room cleaning is not supported')
-        if self._prop_status is not None:
-            cur_status = self.get_prop_value(prop=self._prop_status)
-            if (cur_status is not None
-                    and cur_status not in self._prop_status_docked):
-                stop_action: MIoTSpecAction | _RawAction = (
-                    self._action_map.get('stop-working')
-                    or _RawAction(siid=STOP_WORKING_SIID,
-                                  aiid=STOP_WORKING_AIID))
-                await self._run_action(stop_action)
-                await asyncio.sleep(4)
+        await self._async_stop_if_active()
         room_ids = ','.join(str(segment) for segment in segment_ids)
         await self._run_action(
             _RawAction(siid=ROOM_SWEEP_SIID, aiid=ROOM_SWEEP_AIID),

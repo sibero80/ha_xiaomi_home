@@ -184,10 +184,13 @@ This keeps `mode` semantics intact for every other vacuum model, which matters:
   `miot_client.action_async`. Unknown names raise with the list of valid ones.
 - `_run_action()` handles both spec actions and `_RawAction(siid, aiid)` pairs,
   for actions that exist on the device but are not in the vacuum device map.
-- `async_stop()` falls back to `stop-working` (`2/51`, resolved from
-  `spec_instance` actions) when `stop-sweeping` is absent, and `STOP` is
-  advertised accordingly. `stop-sweeping` (2/2) does exist here, so the
-  fallback is defensive rather than active.
+- `_resolve_stop_action()` picks `stop-working` (`2/51`) only while `status` is
+  in `_prop_status_returning` and uses `_action_stop_sweeping` (`stop-sweeping`,
+  `2/2`) otherwise. Firmware disassembly (`libsweep_iot_sdk.so` + `systemApp`
+  `parseEventControlCmd`) showed that `2/2` (`stop-sweeping`) sends
+  `ctrl_value=0` (stop active cleaning/paused task), whereas `2/51`
+  (`stop-working`) only cancels return-to-charge (`status` 6 or 24) and sends
+  `ctrl_value=1` (start/resume — a no-op while cleaning).
 - `VacuumActivity` status mapping in `Vacuum.__init__` covers all 24 `status`
   (`2/2`) values on `ov42gl` (including `MultiTaskStationWorking`,
   `MultiTaskRecharge`, `MappingPause`, `GoChargeBuildingMap`, `WashBreak`,
@@ -204,10 +207,13 @@ just don't get the feature).
 - `async_get_segments()` reads `2/16` via `miot_client.get_prop_async` and maps
   it through `_parse_rooms()`. Live `2/16` payload observed:
   `{"rooms":[{"id":3,"name":"Sala"},...],"map_uid":1}`.
+- `_async_stop_if_active()` stops and waits 4s when the robot is not docked,
+  using `_resolve_stop_action()` (`2/2` when cleaning/paused, `2/51` when
+  returning). Both `async_clean_segments()` and `async_send_command()`
+  (`start-vacuum-room-sweep`) invoke it before dispatching room cleaning.
 - `async_clean_segments(self, segment_ids: list[str], **kwargs)` (note: HA core
-  `services.py` calls `segment_ids=` by keyword) checks `status`: if the robot
-  is not docked, it runs `stop-working` (`2/51`) and waits 4 seconds (guard
-  against the paused-job whole-house fallback), then calls `2/16`
+  `services.py` calls `segment_ids=` by keyword) calls
+  `_async_stop_if_active()` if needed, then calls `2/16`
   (`start-vacuum-room-sweep`) with `in_list=[{'piid': 15, 'value': '4,7'}]`.
 - `_parse_rooms()` accepts `rooms` / `room_list`, and the keys
   `id|room_id|roomId|roomID` and `name|room_name|roomName|description`. Any
@@ -234,9 +240,12 @@ also preserves non-LAN items in `_refresh_props_list` instead of dropping them.
 4. **Firmware update pending**: cloud reports `4.5.8_0085`, the image on disk is
    `0087`. SigmaStar secure-boot fuse state is still unknown, so no
    modified image has been flashed.
-5. `stop-working` (`2/51`) vs `stop-sweeping` (`2/2`) edge behaviour on a
-   mid-room clean was not separately compared (`async_stop` prefers `2/2`,
-   while `async_clean_segments` reset guard uses `2/51`, which is proven).
+5. `stop-working` (`2/51`) vs `stop-sweeping` (`2/2`) firmware dispatch resolved:
+   `2/2` (`stop-sweeping`) sends `ctrl_value=0` (stop cleaning/paused task),
+   `2/7` (`pause-sweeping`) sends `ctrl_value=2` (pause or cancel return), and
+   `2/51` (`stop-working`) only cancels return-to-charge (`status` 6 or 24) and
+   otherwise sends `ctrl_value=1` (resume/start). `async_stop()` and
+   `_async_stop_if_active()` now pick `2/2` vs `2/51` accordingly.
 
 ## 6. Follow-up cleanup (optional)
 
